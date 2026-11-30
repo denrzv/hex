@@ -1,12 +1,15 @@
 name: Build Hex for Ubuntu 22.04 (x86_64)
 
 on:
+  schedule:
+    # Daily: build upstream's latest stable release if it isn't released here yet.
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
       hex_ref:
-        description: "anomalyco/hex tag or branch to build (e.g. v3.5.2, dev)"
-        required: true
-        default: v3.5.2
+        description: "anomalyco/hex tag or branch to build (e.g. v3.5.2, dev). Empty = latest upstream release, skipped if already built"
+        required: false
+        default: ""
       x86_baseline:
         description: "CPU baseline: v3 = AVX2 (Intel Haswell / 4th-gen Core i7 and newer); ivybridge = older CPUs without AVX2"
         required: true
@@ -20,34 +23,75 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-${{ inputs.hex_ref }}-${{ inputs.x86_baseline }}
-  cancel-in-progress: true
+  group: build-${{ inputs.hex_ref || 'latest' }}-${{ inputs.x86_baseline || 'v3' }}
+  cancel-in-progress: false
 
 env:
+  UPSTREAM: anomalyco/hex
   IMAGE: hex-build-ubuntu2204
   NFPM_VERSION: 2.49.0
   IVYBRIDGE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_FMA=OFF"
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      baseline: ${{ steps.pick.outputs.baseline }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - name: Pick the upstream ref and decide whether to build
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.hex_ref }}
+          BASELINE: ${{ inputs.x86_baseline || 'v3' }}
+        run: |
+          ref=$INPUT_REF
+          build=true
+          if [ -z "$ref" ]; then
+            # The "latest" release excludes prereleases (upstream's ios-beta-* builds).
+            ref=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+            if ! printf '%s' "$ref" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::Upstream's latest release tag '$ref' is not a vX.Y.Z desktop release."
+              exit 1
+            fi
+            suffix=ubuntu22.04
+            [ "$BASELINE" = ivybridge ] && suffix="$suffix-ivybridge"
+            if gh release view "$ref-$suffix" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              build=false
+              echo "::notice::$ref-$suffix is already released; nothing to build."
+            else
+              echo "::notice::New upstream release $ref; building $ref-$suffix."
+            fi
+          fi
+          {
+            echo "ref=$ref"
+            echo "baseline=$BASELINE"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
   build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
       - name: Check out this repository
         uses: actions/checkout@v4
 
-      - name: Check out anomalyco/hex@${{ inputs.hex_ref }}
+      - name: Check out anomalyco/hex@${{ needs.check.outputs.ref }}
         uses: actions/checkout@v4
         with:
-          repository: anomalyco/hex
-          ref: ${{ inputs.hex_ref }}
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.ref }}
           path: hex-src
 
       - name: Compute version and release tag
         id: meta
         env:
-          HEX_REF: ${{ inputs.hex_ref }}
-          BASELINE: ${{ inputs.x86_baseline }}
+          HEX_REF: ${{ needs.check.outputs.ref }}
+          BASELINE: ${{ needs.check.outputs.baseline }}
         run: |
           if printf '%s' "$HEX_REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$'; then
             version=${HEX_REF#v}
@@ -86,7 +130,7 @@ jobs:
       - name: Build Hex inside Ubuntu 22.04
         env:
           HEX_VERSION: ${{ steps.meta.outputs.version }}
-          BASELINE: ${{ inputs.x86_baseline }}
+          BASELINE: ${{ needs.check.outputs.baseline }}
         run: |
           if [ "$BASELINE" = ivybridge ]; then
             export HEX_X86_BASELINE=ivybridge TRANSCRIBE_CMAKE_ARGS="$IVYBRIDGE_CMAKE_ARGS"
@@ -132,9 +176,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
-          HEX_REF: ${{ inputs.hex_ref }}
+          HEX_REF: ${{ needs.check.outputs.ref }}
           HEX_SHA: ${{ steps.meta.outputs.sha }}
-          BASELINE: ${{ inputs.x86_baseline }}
+          BASELINE: ${{ needs.check.outputs.baseline }}
         run: |
           cat > notes.md <<EOF
           Unofficial build of [Hex](https://github.com/anomalyco/hex) **$VERSION** for **Ubuntu 22.04 LTS, x86_64**

@@ -24,15 +24,32 @@ Use the `.deb`. Hex never updates a package-managed install by itself, so it won
 with an official build that needs glibc 2.36. The bare `hex-<version>-linux-x64` executable is
 included too.
 
-## Build a new version
+## Automatic builds
+
+Every day at 06:17 UTC the workflow looks up upstream's latest stable release (`vX.Y.Z`; the
+`ios-beta-*` prereleases are ignored). If this repository has no `vX.Y.Z-ubuntu22.04` release
+yet, it builds and publishes one. To be notified, **Watch → Custom → Releases** on this repository.
+
+Update the laptop with:
+
+```sh
+gh release download <tag> -R denrzv/hex -p '*.deb' && sudo apt install ./hex-*-linux-x64.deb
+```
+
+GitHub turns off scheduled workflows after 60 days without activity in the repository (it emails a
+warning first). If that happens, re-enable the workflow on the Actions tab.
+
+## Build a version by hand
 
 GitHub → **Actions** → **Build Hex for Ubuntu 22.04 (x86_64)** → **Run workflow**, or:
 
 ```sh
-gh workflow run build-ubuntu2204.yml -R denrzv/hex -f hex_ref=v3.5.2 -f x86_baseline=v3
+gh workflow run build-ubuntu2204.yml -R denrzv/hex                   # latest upstream release, if not built yet
+gh workflow run build-ubuntu2204.yml -R denrzv/hex -f hex_ref=v3.5.2 # always builds (re-uploads if released)
 ```
 
 - `hex_ref`: an upstream tag (`v3.5.2`) or branch (`dev`, which builds as `0.0.0-dev-<run>`).
+  Leave it empty for the latest upstream release.
 - `x86_baseline`: `v3` (AVX2, the default) or `ivybridge` for older CPUs without AVX2.
 
 The workflow checks that the binary needs at most glibc 2.35, installs the `.deb` in a clean
