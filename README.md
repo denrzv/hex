@@ -171,7 +171,7 @@ hex labs on filler-words
 hex labs on failure-notices
 ```
 
-## Local AI model for meeting summaries and live chapters
+## Local AI model for meeting summaries and live chapters (not yet tried)
 
 Meeting titles, summaries, and the `live-chapters` Lab need an AI model. On Linux, Hex sends the
 transcript to **OpenCode**, which forwards it to the model you configure. That model can run
