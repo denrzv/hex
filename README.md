@@ -24,6 +24,82 @@ Use the `.deb`. Hex never updates a package-managed install by itself, so it won
 with an official build that needs glibc 2.36. The bare `hex-<version>-linux-x64` executable is
 included too.
 
+## After installing: meeting recording needs a newer PipeWire
+
+Meeting recording (Labs › Meetings) records your microphone through ALSA. It records the other
+speakers (system audio) by running PipeWire's `pw-record` like this:
+
+```
+pw-record … -P '{ stream.capture.sink = true … target.object = "<sink>" }' -
+```
+
+Ubuntu 22.04 ships PipeWire **0.3.48**, which can't run that command:
+
+| Hex needs | PipeWire 0.3.48 | Supported since |
+|---|---|---|
+| `pw-record -P/--properties` | missing: `pw-record` exits with "invalid option -- 'P'" | 0.3.52 |
+| raw audio on stdout (`-`) | writes a WAV file instead | ~0.3.65 |
+| `target.object` (pick an output) | ignored by 22.04's WirePlumber 0.4.8 | 0.3.64 era |
+
+**Symptom:** a meeting recording contains only your own voice, even with "whole computer" selected.
+
+Check:
+
+```sh
+pactl info | grep "Server Name"     # e.g. "PulseAudio (on PipeWire 0.3.48)"
+pw-record --version
+pw-record -P '{ stream.capture.sink = true }' /tmp/t.wav   # "invalid option" = too old
+```
+
+### Fix: upgrade PipeWire and WirePlumber, staying on Ubuntu 22.04
+
+The community `pipewire-debian` PPA provides PipeWire 1.x built for 22.04 (jammy):
+
+```sh
+sudo add-apt-repository ppa:pipewire-debian/pipewire-upstream
+sudo add-apt-repository ppa:pipewire-debian/wireplumber-upstream
+sudo apt update
+
+# Preview: the Remv lines should only be PipeWire / media-session packages
+sudo apt full-upgrade --simulate | grep -E '^(Inst|Remv)'
+
+sudo apt full-upgrade
+sudo apt install wireplumber libspa-0.2-bluetooth
+sudo apt remove pipewire-media-session   # only if installed; WirePlumber replaces it
+reboot
+```
+
+`apt full-upgrade` does not move you to Ubuntu 24.04. It only installs packages from your `jammy`
+sources and the PPAs, and only `do-release-upgrade` changes the Ubuntu version. To stop Ubuntu from
+offering 24.04 at all:
+
+```sh
+sudo sed -i 's/^Prompt=.*/Prompt=never/' /etc/update-manager/release-upgrades
+```
+
+Verify after the reboot:
+
+```sh
+pw-record --version                          # 1.x
+pactl info | grep "Server Name"              # "PulseAudio (on PipeWire 1.x.x)"
+# Play something in the headphones for ~5 s, then Ctrl-C and listen:
+pw-record -P '{ stream.capture.sink = true }' --target "$(pactl get-default-sink)" /tmp/sys.wav
+paplay /tmp/sys.wav
+```
+
+To undo: `sudo apt install ppa-purge`, then
+`sudo ppa-purge ppa:pipewire-debian/wireplumber-upstream` and
+`sudo ppa-purge ppa:pipewire-debian/pipewire-upstream`.
+
+### Tips
+
+- With wireless headphones that have both a USB dongle and Bluetooth (for example Razer Barracuda),
+  use the dongle for meetings. Over Bluetooth, the headset switches to low-quality hands-free audio
+  while its microphone is in use.
+- Hex records every hardware output, but it skips virtual sinks (EasyEffects, combine, loopback)
+  and sink names containing spaces or quotes. Check where the call plays with `pactl list short sinks`.
+- No rebuild is needed: Hex runs the system's `pw-record`, so upgrading PipeWire is enough.
+
 ## Automatic builds
 
 Every day at 06:17 UTC the workflow looks up upstream's latest stable release (`vX.Y.Z`; the
