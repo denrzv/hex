@@ -100,6 +100,77 @@ To undo: `sudo apt install ppa-purge`, then
   and sink names containing spaces or quotes. Check where the call plays with `pactl list short sinks`.
 - No rebuild is needed: Hex runs the system's `pw-record`, so upgrading PipeWire is enough.
 
+## Recommended Labs features
+
+Labs features are experimental and off by default. Turn them on in **Settings → Labs** or from a
+terminal:
+
+```sh
+hex labs list            # what's available on this machine
+hex labs on <name>
+hex labs off <name>
+```
+
+This list is based on Hex 3.5.2 on Linux. Names can change between versions, so check
+`hex labs list` after updating.
+
+### Meetings
+
+| Name | What it does |
+|---|---|
+| `live-chapters` | Splits the meeting transcript into chapters while it records |
+| `transcript-edits` | Select and delete lines in a saved transcript; summaries and exports use what's left |
+| `stop-any-call-recording` | Stops a recording 30 s after the call app releases the microphone |
+| `meeting-audio-source` | Records one app or one output device instead of all computer audio (keeps notifications and music out) |
+| `drop-transcribe` | Drop an audio/video file (MP4, MKV, WebM, MP3, M4A, …) on the Hex window to get a transcript next to it |
+| `keep-recordings` | Keeps dictation audio in History, so it can be transcribed again with another model |
+
+### Dictation
+
+| Name | What it does |
+|---|---|
+| `live-text` | Shows your words beside the recording indicator while you speak |
+| `failure-notices` | Shows why a dictation failed instead of silently doing nothing |
+| `filler-words` | Removes "um" and "uh" without an AI model |
+| `spoken-formatting` | "new line", "new paragraph", "open/close quote" become line breaks and quotes |
+| `spoken-symbols` | "comma", "colon", "underscore", "hashtag" become symbols |
+| `stop-phrase` | Say a phrase to finish a hands-free dictation; the phrase isn't pasted |
+| `vocabulary-files` | Import and export custom vocabulary (names, project terms) as CSV |
+| `dictation-style` | Writes each dictation as Polished, Casual, Notes, or Verbatim |
+
+### Other
+
+| Name | What it does |
+|---|---|
+| `terminal-paste-shortcut` | A second dictation shortcut that always pastes with Ctrl+Shift+V (for terminals) |
+| `typed-text` | Runs Hex's cleanup on text already typed in the focused field and replaces it |
+| `skip-pauses` | Shortens long pauses before transcribing, so text pastes sooner on laptops without a strong GPU |
+| `unload-idle` | Frees the speech model's memory after a period of no use |
+| `confirm-long-cancels` | After 10 s of recording, cancelling needs a second press |
+| `history-stats` | Dictation statistics: time saved, most active hours, a heatmap |
+
+### X11 or Wayland
+
+Check your session with `echo $XDG_SESSION_TYPE`.
+
+- **X11:** everything above works. Skip `gnome-meeting-capsules`, `gnome-annotate`, and
+  `gnome-clipboard-restore`, because X11 shows overlays and restores the clipboard without them.
+  `live-typing` isn't available on X11.
+- **GNOME on Wayland:** also turn on `gnome-meeting-capsules` (the meeting offer and recording
+  indicator float over the call), `gnome-annotate`, and `gnome-clipboard-restore`. They need
+  XWayland to be running. `live-typing` types your words into the text box as you speak.
+
+### Starter set
+
+```sh
+hex labs on live-chapters
+hex labs on stop-any-call-recording
+hex labs on drop-transcribe
+hex labs on live-text
+hex labs on filler-words
+hex labs on failure-notices
+```
+
 ## Automatic builds
 
 Every day at 06:17 UTC the workflow looks up upstream's latest stable release (`vX.Y.Z`; the
