@@ -1,0 +1,160 @@
+name: Build Hex for Ubuntu 22.04 (x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hex_ref:
+        description: "anomalyco/hex tag or branch to build (e.g. v3.5.2, dev)"
+        required: true
+        default: v3.5.2
+      x86_baseline:
+        description: "CPU baseline: v3 = AVX2 (Intel Haswell / 4th-gen Core i7 and newer); ivybridge = older CPUs without AVX2"
+        required: true
+        default: v3
+        type: choice
+        options:
+          - v3
+          - ivybridge
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ inputs.hex_ref }}-${{ inputs.x86_baseline }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: hex-build-ubuntu2204
+  NFPM_VERSION: 2.49.0
+  IVYBRIDGE_CMAKE_ARGS: "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_FMA=OFF"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Check out anomalyco/hex@${{ inputs.hex_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: anomalyco/hex
+          ref: ${{ inputs.hex_ref }}
+          path: hex-src
+
+      - name: Compute version and release tag
+        id: meta
+        env:
+          HEX_REF: ${{ inputs.hex_ref }}
+          BASELINE: ${{ inputs.x86_baseline }}
+        run: |
+          if printf '%s' "$HEX_REF" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$'; then
+            version=${HEX_REF#v}
+          else
+            version="0.0.0-dev-${GITHUB_RUN_NUMBER}"
+          fi
+          suffix=ubuntu22.04
+          [ "$BASELINE" = ivybridge ] && suffix="$suffix-ivybridge"
+          sha=$(git -C hex-src rev-parse HEAD)
+          {
+            echo "version=$version"
+            echo "tag=v$version-$suffix"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building Hex $version ($HEX_REF @ $sha), baseline $BASELINE"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the Ubuntu 22.04 build image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          file: docker/ubuntu2204.Dockerfile
+          tags: ${{ env.IMAGE }}
+          load: true
+          cache-from: type=gha,scope=ubuntu2204
+          cache-to: type=gha,scope=ubuntu2204,mode=max
+
+      - name: Build Hex inside Ubuntu 22.04
+        env:
+          HEX_VERSION: ${{ steps.meta.outputs.version }}
+          BASELINE: ${{ inputs.x86_baseline }}
+        run: |
+          if [ "$BASELINE" = ivybridge ]; then
+            export HEX_X86_BASELINE=ivybridge TRANSCRIBE_CMAKE_ARGS="$IVYBRIDGE_CMAKE_ARGS"
+          else
+            export HEX_X86_BASELINE= TRANSCRIBE_CMAKE_ARGS=
+          fi
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE/hex-src:/src" --workdir /src \
+            --env HOME=/tmp --env HEX_VERSION --env HEX_X86_BASELINE --env TRANSCRIBE_CMAKE_ARGS \
+            "$IMAGE" scripts/build-linux.sh
+
+      - name: Check glibc / libstdc++ floor (Ubuntu 22.04)
+        run: ./scripts/check-glibc.sh "hex-src/dist/hex-${{ steps.meta.outputs.version }}-linux-x64"
+
+      - name: Package .deb and .rpm
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+          # Upstream's .deb requires glibc 2.36 (Debian 12); this build needs only 2.35.
+          sed -i 's/libc6 (>= 2.36)/libc6 (>= 2.35)/' hex-src/packaging/linux/nfpm.yaml
+          grep -q 'libc6 (>= 2.35)' hex-src/packaging/linux/nfpm.yaml
+          hex-src/scripts/package-linux.sh \
+            "hex-src/dist/hex-${{ steps.meta.outputs.version }}-linux-x64" \
+            "${{ steps.meta.outputs.version }}" x64 hex-src/dist
+          ls -la hex-src/dist
+
+      - name: Smoke test in a clean Ubuntu 22.04 container
+        run: |
+          docker run --rm --volume "$GITHUB_WORKSPACE/hex-src/dist:/dist:ro" ubuntu:22.04 sh -euc '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
+            if ldd /usr/bin/hex | grep "not found"; then exit 1; fi
+            hex --version
+          '
+
+      - name: Write checksums
+        working-directory: hex-src/dist
+        run: sha256sum hex-* > SHA256SUMS && cat SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          HEX_REF: ${{ inputs.hex_ref }}
+          HEX_SHA: ${{ steps.meta.outputs.sha }}
+          BASELINE: ${{ inputs.x86_baseline }}
+        run: |
+          cat > notes.md <<EOF
+          Unofficial build of [Hex](https://github.com/anomalyco/hex) **$VERSION** for **Ubuntu 22.04 LTS, x86_64**
+          (glibc 2.35). Built from \`anomalyco/hex@$HEX_REF\` (\`$HEX_SHA\`), CPU baseline: \`$BASELINE\`.
+
+          ### Install
+          \`\`\`sh
+          gh release download $TAG -R $GITHUB_REPOSITORY -p '*.deb'
+          sudo apt install ./hex-$VERSION-linux-x64.deb wl-clipboard
+          hex model install
+          hex
+          \`\`\`
+
+          The \`.deb\` is recommended: Hex never self-updates a package-managed install, so it will not
+          replace itself with an official build that needs glibc 2.36.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" hex-src/dist/* --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" hex-src/dist/* --title "Hex $VERSION for Ubuntu 22.04 (x86_64, $BASELINE)" \
+              --notes-file notes.md --target "$GITHUB_SHA"
+          fi

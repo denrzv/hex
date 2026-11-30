@@ -1,0 +1,48 @@
+# Hex builds for Ubuntu 22.04 LTS (x86_64)
+
+These are unofficial builds of [Hex](https://github.com/anomalyco/hex) (local voice dictation and
+meeting recording) for **Ubuntu 22.04 LTS on x86_64 (Intel/AMD)**.
+
+Official Linux builds are compiled on Debian 12 and need glibc 2.36, so they don't start on
+Ubuntu 22.04 (glibc 2.35). This repository runs upstream's own release pipeline
+(`scripts/build-linux.sh` and `scripts/package-linux.sh`) inside an `ubuntu:22.04` Docker image on
+GitHub's x86_64 runners, then publishes the result as a GitHub Release.
+
+## Install on the laptop
+
+```sh
+# CPU check: the default build needs AVX2 (Intel Haswell / 4th-gen Core i7, 2013+)
+grep -o -m1 avx2 /proc/cpuinfo || echo "no AVX2: use an *-ivybridge release"
+
+gh release download -R denrzv/hex -p '*.deb'        # or download it from the Releases page
+sudo apt install ./hex-*-linux-x64.deb wl-clipboard # wl-clipboard only matters on Wayland
+hex model install
+hex
+```
+
+Use the `.deb`. Hex never updates a package-managed install by itself, so it won't replace itself
+with an official build that needs glibc 2.36. The bare `hex-<version>-linux-x64` executable is
+included too.
+
+## Build a new version
+
+GitHub → **Actions** → **Build Hex for Ubuntu 22.04 (x86_64)** → **Run workflow**, or:
+
+```sh
+gh workflow run build-ubuntu2204.yml -R denrzv/hex -f hex_ref=v3.5.2 -f x86_baseline=v3
+```
+
+- `hex_ref`: an upstream tag (`v3.5.2`) or branch (`dev`, which builds as `0.0.0-dev-<run>`).
+- `x86_baseline`: `v3` (AVX2, the default) or `ivybridge` for older CPUs without AVX2.
+
+The workflow checks that the binary needs at most glibc 2.35, installs the `.deb` in a clean
+`ubuntu:22.04` container, runs `hex --version`, and publishes the release
+`v<version>-ubuntu22.04` with the executable, `.deb`, `.rpm`, and `SHA256SUMS`.
+
+## Files
+
+- `docker/ubuntu2204.Dockerfile`: the build image, adapted from upstream
+  `packaging/linux/build.Dockerfile`, with GCC 12, newer CMake, Vulkan headers and `glslc` built
+  from source, and Rust stable.
+- `scripts/check-glibc.sh`: fails if the binary needs a newer glibc or libstdc++ than Ubuntu 22.04 has.
+- `.github/workflows/build-ubuntu2204.yml`: build, check, package, smoke test, and release.
