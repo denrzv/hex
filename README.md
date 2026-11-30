@@ -171,7 +171,7 @@ hex labs on filler-words
 hex labs on failure-notices
 ```
 
-## Local AI model for meeting summaries and live chapters (not yet tried)
+## Local AI model for meeting summaries and live chapters
 
 Meeting titles, summaries, and the `live-chapters` Lab need an AI model. On Linux, Hex sends the
 transcript to **OpenCode**, which forwards it to the model you configure. That model can run
@@ -215,10 +215,21 @@ that works on Intel graphics. Download the Ubuntu Vulkan x64 build from its rele
 `mesa-vulkan-drivers`, which Hex already needs.
 
 ```sh
+sudo apt install mesa-vulkan-drivers vulkan-tools
+vulkaninfo --summary | grep -i devicename     # should list your Intel GPU
+
+mkdir -p ~/opt && cd ~/opt
+gh release download -R ggml-org/llama.cpp -p 'llama-*-bin-ubuntu-vulkan-x64.tar.gz'
+tar -xzf llama-*-bin-ubuntu-vulkan-x64.tar.gz && rm llama-*-bin-ubuntu-vulkan-x64.tar.gz
+ln -sfn "$(ls -d ~/opt/llama-b* | tail -1)" ~/opt/llama
+
 # OpenAI-compatible API on port 8080; downloads the model on first run
-./llama-server -hf unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M \
-  -c 8192 -ngl 99 --port 8080 --jinja
+~/opt/llama/llama-server -hf unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M --alias qwen3-4b \
+  -c 8192 -ngl 99 --host 127.0.0.1 --port 8080 --jinja
+curl -s http://127.0.0.1:8080/v1/models    # in another terminal: lists qwen3-4b
 ```
+
+The release build needs glibc ≤ 2.34 and GLIBCXX 3.4.30, so it runs on Ubuntu 22.04.
 
 - `-c 8192`: the summary prompt needs at least 8k of context. Smaller defaults silently cut the
   transcript off. With Ollama, set `OLLAMA_CONTEXT_LENGTH=8192`.
@@ -229,26 +240,86 @@ Ollama is easier to set up, but its Intel GPU (Vulkan) support is newer and less
 ### Check the speed before connecting it to Hex
 
 ```sh
-./llama-bench -m <model>.gguf -p 4096 -n 128 -ngl 99
+model=$(ls ~/.cache/llama.cpp/*Qwen3-4B-Instruct-2507*Q4_K_M*.gguf | head -1)
+~/opt/llama/llama-bench -m "$model" -p 4096 -n 128 -ngl 99   # integrated GPU
+~/opt/llama/llama-bench -m "$model" -p 4096 -n 128 -ngl 0    # CPU only
 ```
 
 You want **`pp4096` ≥ ~100 tokens/s** (reading the prompt) and **`tg128` ≥ ~8 tokens/s**
 (writing). Then a summary finishes in under ~50 s. If it's slower, try a 3B model or switch
 between `-ngl 0` and `-ngl 99`.
 
-### Connect it to Hex
+Give the server a short model name with `--alias qwen3-4b`, so OpenCode can refer to it.
 
-1. **Run the OpenCode V2 service.** Hex never starts OpenCode. It only uses an already running
-   **V2** service, found through `~/.local/state/opencode/service.json`. OpenCode 1.x isn't
-   supported; see upstream's
-   [docs/opencode-compatibility.md](https://github.com/anomalyco/hex/blob/dev/docs/opencode-compatibility.md).
-2. **Add llama-server to OpenCode as an OpenAI-compatible provider** at
-   `http://127.0.0.1:8080/v1`. In OpenCode 1.x's `opencode.json` that was a provider with
-   `"npm": "@ai-sdk/openai-compatible"` and `"options": { "baseURL": "http://127.0.0.1:8080/v1" }`.
-   V2's config format may differ, so check the OpenCode V2 docs.
-3. **Turn on summaries in Hex:** Settings → Meetings → After a meeting → **Summaries: on**, then
-   pick the local model under **Model** (saved as `meetings.opencode_model` = `provider/model`).
-4. Turn on the `live-chapters` Lab if you want chapters.
+### Install OpenCode V2 and connect it to Hex
+
+Hex only talks to an already running **OpenCode V2** service, which it finds through
+`~/.local/state/opencode/service*.json`. Hex never starts OpenCode, and OpenCode 1.x (the
+`opencode-ai` npm package) isn't supported. See upstream's
+[docs/opencode-compatibility.md](https://github.com/anomalyco/hex/blob/dev/docs/opencode-compatibility.md).
+The V2 Linux binary needs glibc ≤ 2.34, so it runs on Ubuntu 22.04.
+
+1. **Install** (into `~/.opencode/bin`, which the installer adds to `PATH`):
+
+   ```sh
+   curl -fsSL https://opencode.ai/v2/install | bash
+   exec $SHELL -l
+   opencode --version
+   ```
+
+2. **Add the local model** in `~/.config/opencode/opencode.jsonc`. This is the V2 format for a custom
+   OpenAI-compatible provider; llama-server ignores the API key:
+
+   ```jsonc
+   {
+     "$schema": "https://opencode.ai/config.json",
+     "model": "local/qwen3-4b",
+     "providers": {
+       "local": {
+         "name": "Local llama.cpp",
+         "package": "@opencode/ai/providers/openai-compatible",
+         "settings": {
+           "baseURL": "http://127.0.0.1:8080/v1",
+           "apiKey": "local"
+         },
+         "models": {
+           "qwen3-4b": { "name": "Qwen3 4B Instruct (local)" }
+         }
+       }
+     }
+   }
+   ```
+
+   With Ollama instead of llama-server, no provider block is needed: OpenCode finds Ollama at
+   `http://127.0.0.1:11434` by itself.
+
+3. **Start the background service** (it listens on `http://127.0.0.1:49374`):
+
+   ```sh
+   opencode service start
+   opencode service status
+   ls -l ~/.local/state/opencode/service*.json   # the file Hex looks for
+   ```
+
+   After editing the config, run `opencode service restart`. To start the service at login, add
+   `opencode service start` (full path `~/.opencode/bin/opencode`) to GNOME's **Startup
+   Applications**.
+
+4. **Turn on summaries in Hex:** Settings → Meetings → After a meeting → **Summaries: on**, then
+   choose `local/qwen3-4b` under **Model** (saved as `meetings.opencode_model`). Or from a terminal:
+
+   ```sh
+   hex settings set meetings.opencode_model local/qwen3-4b
+   ```
+
+5. Turn on the `live-chapters` Lab if you want chapters. Test with **Summarize** on an existing
+   meeting first.
+
+| Hex says | Meaning |
+|---|---|
+| "OpenCode isn't running" | Start it with `opencode service start` |
+| "OpenCode answered without JSON" / "invalid JSON" | The model didn't follow the format; use an instruct (not thinking) model |
+| A timeout | The model is too slow for the limits above; check `llama-bench` and try a 3B model |
 
 ### Caveats
 
