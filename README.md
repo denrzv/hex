@@ -171,6 +171,92 @@ hex labs on filler-words
 hex labs on failure-notices
 ```
 
+## Local AI model for meeting summaries and live chapters (not yet tried)
+
+Meeting titles, summaries, and the `live-chapters` Lab need an AI model. On Linux, Hex sends the
+transcript to **OpenCode**, which forwards it to the model you configure. That model can run
+locally, so nothing leaves the laptop.
+
+### What Hex asks of the model (from the Hex 3.5.2 source)
+
+| Feature | Text per request | Time limit | Returns |
+|---|---|---|---|
+| Live chapters (every ~3 min of meeting) | ≤ 3,600 chars (~1k tokens) | **20 s** | 2–5 word chapter name, JSON |
+| Chapter boundary refining (after the meeting) | small excerpt | 30 s per call | line numbers, JSON |
+| Title | ≤ 5,000 chars (~1.5k tokens) | 30 s | `{"title": …}` |
+| Summary | ≤ 12,000 chars (~3–4k tokens) | **60 s per call, 90 s total** | title + summary of ≤ 2 sentences, JSON |
+
+Hex calls OpenCode's plain generation endpoint (`/api/generate`), not an agent session, so no agent
+instructions or tool lists are added to the prompt. These are short, simple jobs, and speed is
+what matters: the laptop must read about 4k tokens and answer within 60 s.
+
+### Which model
+
+On an Intel i7 with integrated graphics (Vulkan) and 32 GB RAM, memory isn't the limit; speed is.
+
+- **Use 3–4B instruct models, 4-bit quantized (Q4_K_M, ~2.5 GB).** Expect roughly 15–40 s to read
+  a 4k-token prompt on the iGPU, which fits every time limit.
+- **7–8B models are too slow here.** Reading the summary prompt alone likely takes 60–150 s, so
+  summaries time out and live chapters miss their 20 s window.
+- **Avoid "thinking" or reasoning variants.** They spend the time limit reasoning before they answer.
+
+| Model | Notes |
+|---|---|
+| **Qwen3-4B-Instruct-2507** | First choice: good at following instructions and producing JSON, many languages. Use the Instruct-2507 version, not the thinking one |
+| Gemma 3 4B Instruct | Many languages, writes summaries well |
+| Llama 3.2 3B Instruct / Phi-4-mini (3.8B) | Fine for English-only meetings |
+
+Newer models in the same 3–4B size class work too. Check them with the speed test below.
+
+### Run it with Vulkan (llama.cpp)
+
+`llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) has Vulkan support
+that works on Intel graphics. Download the Ubuntu Vulkan x64 build from its releases. It needs
+`mesa-vulkan-drivers`, which Hex already needs.
+
+```sh
+# OpenAI-compatible API on port 8080; downloads the model on first run
+./llama-server -hf unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M \
+  -c 8192 -ngl 99 --port 8080 --jinja
+```
+
+- `-c 8192`: the summary prompt needs at least 8k of context. Smaller defaults silently cut the
+  transcript off. With Ollama, set `OLLAMA_CONTEXT_LENGTH=8192`.
+- `-ngl 99`: run on the integrated GPU. Compare with `-ngl 0` (CPU only) and keep the faster one.
+
+Ollama is easier to set up, but its Intel GPU (Vulkan) support is newer and less certain.
+
+### Check the speed before connecting it to Hex
+
+```sh
+./llama-bench -m <model>.gguf -p 4096 -n 128 -ngl 99
+```
+
+You want **`pp4096` ≥ ~100 tokens/s** (reading the prompt) and **`tg128` ≥ ~8 tokens/s**
+(writing). Then a summary finishes in under ~50 s. If it's slower, try a 3B model or switch
+between `-ngl 0` and `-ngl 99`.
+
+### Connect it to Hex
+
+1. **Run the OpenCode V2 service.** Hex never starts OpenCode. It only uses an already running
+   **V2** service, found through `~/.local/state/opencode/service.json`. OpenCode 1.x isn't
+   supported; see upstream's
+   [docs/opencode-compatibility.md](https://github.com/anomalyco/hex/blob/dev/docs/opencode-compatibility.md).
+2. **Add llama-server to OpenCode as an OpenAI-compatible provider** at
+   `http://127.0.0.1:8080/v1`. In OpenCode 1.x's `opencode.json` that was a provider with
+   `"npm": "@ai-sdk/openai-compatible"` and `"options": { "baseURL": "http://127.0.0.1:8080/v1" }`.
+   V2's config format may differ, so check the OpenCode V2 docs.
+3. **Turn on summaries in Hex:** Settings → Meetings → After a meeting → **Summaries: on**, then
+   pick the local model under **Model** (saved as `meetings.opencode_model` = `provider/model`).
+4. Turn on the `live-chapters` Lab if you want chapters.
+
+### Caveats
+
+- Upstream says live chapters "have not run in a real recording", so expect rough edges with any
+  model. Summaries and titles are more mature.
+- The same OpenCode model also serves Modes rewriting in dictation. That runs while you wait for
+  the paste, so a 3B model feels noticeably faster there.
+
 ## Automatic builds
 
 Every day at 06:17 UTC the workflow looks up upstream's latest stable release (`vX.Y.Z`; the
