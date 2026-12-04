@@ -171,87 +171,114 @@ hex labs on filler-words
 hex labs on failure-notices
 ```
 
-## Local AI model for meeting summaries and live chapters (not yet tried)
+## Local AI model for meeting summaries and live chapters
 
 Meeting titles, summaries, and the `live-chapters` Lab need an AI model. On Linux, Hex sends the
 transcript to **OpenCode**, which forwards it to the model you configure. That model can run
 locally, so nothing leaves the laptop.
 
+**Tested setup:** Qwen3.5-4B (4-bit), thinking off, served by Intel's **OpenVINO Model Server** on
+the integrated GPU, connected through OpenCode V2. A 15-minute meeting's summary takes **~27 s**,
+inside Hex's 60 s limit.
+
+| Laptop | Value |
+|---|---|
+| CPU / GPU | Intel Core i7, Meteor Lake, Intel Arc Graphics (integrated, shared memory) |
+| RAM | 32 GB |
+| System | Ubuntu 22.04, kernel 6.8, X11, Mesa 25.0.7 |
+
 ### What Hex asks of the model (from the Hex 3.5.2 source)
 
 | Feature | Text per request | Time limit | Returns |
 |---|---|---|---|
-| Live chapters (every ~3 min of meeting) | ≤ 3,600 chars (~1k tokens) | **20 s** | 2–5 word chapter name, JSON |
-| Chapter boundary refining (after the meeting) | small excerpt | 30 s per call | line numbers, JSON |
+| Live chapters (every ~3 min of meeting) | ≤ 3,600 chars (~1k tokens) | **20 s** | 2–6 word chapter name, JSON |
+| Chapter boundary refining (after the meeting) | ≤ 6,000 chars | 30 s per call | line numbers, JSON |
 | Title | ≤ 5,000 chars (~1.5k tokens) | 30 s | `{"title": …}` |
-| Summary | ≤ 12,000 chars (~3–4k tokens) | **60 s per call, 90 s total** | title + summary of ≤ 2 sentences, JSON |
+| Summary | ≤ 12,000 chars (~3k tokens) | **60 s per call, 90 s total** | title + summary of ≤ 2 sentences, JSON |
 
-Hex calls OpenCode's plain generation endpoint (`/api/generate`), not an agent session, so no agent
-instructions or tool lists are added to the prompt. These are short, simple jobs, and speed is
-what matters: the laptop must read about 4k tokens and answer within 60 s.
+Hex calls OpenCode's plain generation endpoint, not an agent session, so no agent instructions or
+tool lists are added to the prompt. Reading the prompt is most of the work: about 3k tokens must be
+read and answered within 60 s.
 
-### Which model
+- **Summaries are short by design:** a title of up to 8 words and at most two sentences, in the
+  language spoken in the meeting. There is no setting to make them longer. For full minutes, see
+  [Detailed minutes](#detailed-minutes) below.
+- **Live chapters need a longer meeting.** The model reads each 3 minutes of meeting (with at least
+  40 new words), and a new chapter must be heard on two passes in a row and last at least 90 s.
+  The first chapter appears after ~3 minutes, a second one after ~9 minutes at the earliest. Under
+  3 minutes there are no chapters; they pay off in meetings of 15+ minutes with several topics.
 
-On an Intel i7 with integrated graphics (Vulkan) and 32 GB RAM, memory isn't the limit; speed is.
+### 1. Upgrade the Intel graphics driver (Mesa)
 
-- **Use 3–4B instruct models, 4-bit quantized (Q4_K_M, ~2.5 GB).** Expect roughly 15–40 s to read
-  a 4k-token prompt on the iGPU, which fits every time limit.
-- **7–8B models are too slow here.** Reading the summary prompt alone likely takes 60–150 s, so
-  summaries time out and live chapters miss their 20 s window.
-- **Avoid "thinking" or reasoning variants.** They spend the time limit reasoning before they answer.
-
-| Model | Notes |
-|---|---|
-| **Qwen3-4B-Instruct-2507** | First choice: good at following instructions and producing JSON, many languages. Use the Instruct-2507 version, not the thinking one |
-| Gemma 3 4B Instruct | Many languages, writes summaries well |
-| Llama 3.2 3B Instruct / Phi-4-mini (3.8B) | Fine for English-only meetings |
-
-Newer models in the same 3–4B size class work too. Check them with the speed test below.
-
-### Run it with Vulkan (llama.cpp)
-
-`llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) has Vulkan support
-that works on Intel graphics. Download the Ubuntu Vulkan x64 build from its releases. It needs
-`mesa-vulkan-drivers`, which Hex already needs.
+Ubuntu 22.04 ships Mesa 23.2. On Meteor Lake (Intel Arc integrated graphics) it hangs the GPU as
+soon as a model runs on it: Ollama/llama.cpp fail with `vk::DeviceLostError`, and `dmesg` shows
+`i915 … GPU HANG … in llama-server`. Mesa 25 fixes this. The `kisak-mesa` PPA no longer builds for
+22.04; use `ppa:kisak/turtle`, which does:
 
 ```sh
-sudo apt install mesa-vulkan-drivers vulkan-tools
-vulkaninfo --summary | grep -i devicename     # should list your Intel GPU
-
-mkdir -p ~/opt && cd ~/opt
-gh release download -R ggml-org/llama.cpp -p 'llama-*-bin-ubuntu-vulkan-x64.tar.gz'
-tar -xzf llama-*-bin-ubuntu-vulkan-x64.tar.gz && rm llama-*-bin-ubuntu-vulkan-x64.tar.gz
-ln -sfn "$(ls -d ~/opt/llama-b* | tail -1)" ~/opt/llama
-
-# OpenAI-compatible API on port 8080; downloads the model on first run
-~/opt/llama/llama-server -hf unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M --alias qwen3-4b \
-  -c 8192 -ngl 99 --host 127.0.0.1 --port 8080 --jinja
-curl -s http://127.0.0.1:8080/v1/models    # in another terminal: lists qwen3-4b
+glxinfo -B | grep -i 'version string'      # needs mesa-utils; "Mesa 23.2.1…" = too old
+sudo add-apt-repository ppa:kisak/turtle
+sudo apt update
+sudo apt full-upgrade --simulate | grep -i mesa   # preview: only Mesa / graphics packages
+sudo apt full-upgrade
+sudo reboot
 ```
 
-The release build needs glibc ≤ 2.34 and GLIBCXX 3.4.30, so it runs on Ubuntu 22.04.
-
-- `-c 8192`: the summary prompt needs at least 8k of context. Smaller defaults silently cut the
-  transcript off. With Ollama, set `OLLAMA_CONTEXT_LENGTH=8192`.
-- `-ngl 99`: run on the integrated GPU. Compare with `-ngl 0` (CPU only) and keep the faster one.
-
-Ollama is easier to set up, but its Intel GPU (Vulkan) support is newer and less certain.
-
-### Check the speed before connecting it to Hex
+Check after the reboot:
 
 ```sh
-model=$(ls ~/.cache/llama.cpp/*Qwen3-4B-Instruct-2507*Q4_K_M*.gguf | head -1)
-~/opt/llama/llama-bench -m "$model" -p 4096 -n 128 -ngl 99   # integrated GPU
-~/opt/llama/llama-bench -m "$model" -p 4096 -n 128 -ngl 0    # CPU only
+glxinfo -B | grep -i 'version string'      # "Mesa 25.0.7 - kisak-mesa PPA" or newer
+sudo dmesg | grep -i 'gpu hang'            # should print nothing, also after running a model
 ```
 
-You want **`pp4096` ≥ ~100 tokens/s** (reading the prompt) and **`tg128` ≥ ~8 tokens/s**
-(writing). Then a summary finishes in under ~50 s. If it's slower, try a 3B model or switch
-between `-ngl 0` and `-ngl 99`.
+### 2. Run the model with OpenVINO Model Server
 
-Give the server a short model name with `--alias qwen3-4b`, so OpenCode can refer to it.
+[OpenVINO Model Server](https://github.com/openvinotoolkit/model_server) (OVMS) is Intel's own
+inference server. It runs on the integrated GPU through Intel's GPU compute path instead of Vulkan,
+and serves an OpenAI-compatible API. Intel publishes models already converted for it on
+[Hugging Face](https://huggingface.co/OpenVINO), including `OpenVINO/Qwen3.5-4B-int4-ov`.
 
-### Install OpenCode V2 and connect it to Hex
+Install Docker if needed (`sudo apt install docker.io && sudo usermod -aG docker $USER`, then log
+out and in). Start the server; the first start downloads about 2.5 GB into `~/models`:
+
+```sh
+mkdir -p ~/models
+docker run -d --name ovms --restart unless-stopped --user $(id -u):$(id -g) \
+  --device /dev/dri --group-add $(stat -c '%g' /dev/dri/renderD128) \
+  -p 127.0.0.1:8000:8000 -v ~/models:/models:rw \
+  openvino/model_server:2026.5.0-gpu \
+  --source_model OpenVINO/Qwen3.5-4B-int4-ov --model_repository_path /models \
+  --rest_port 8000 --target_device GPU
+
+docker logs -f ovms                                        # wait until loaded, then Ctrl+C
+curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[].id'   # OpenVINO/Qwen3.5-4B-int4-ov
+```
+
+- `--restart unless-stopped` starts it again after every reboot.
+- Write the `--device` and `--group-add` flags out as above. Putting them in a shell variable
+  fails in zsh (`unknown flag: --device /dev/dri --group-add …`), because zsh doesn't split
+  variables into words.
+- If the name `ovms` is taken by a failed attempt, remove it with `docker rm -f ovms` first.
+- If Ollama also runs, stop it (`sudo systemctl disable --now ollama`): both share the same GPU
+  memory.
+
+**Speed test** with a ~3k-token dummy transcript, the size of a real summary request:
+
+```sh
+P="$(printf 'Title and summarize this meeting in at most two sentences. Answer only JSON {"title":"...","summary":"..."}.\n\nMeeting transcript:\n\n'; \
+     yes 'Them: We discussed the release plan, the budget, and who owns the database migration next week.' | head -c 12000)"
+jq -n --arg p "$P" '{model:"OpenVINO/Qwen3.5-4B-int4-ov", reasoning_effort:"none", stream:false,
+                     messages:[{role:"user", content:$p}]}' > /tmp/req.json
+time curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d @/tmp/req.json \
+  | jq '{answer: .choices[0].message.content, usage}'
+```
+
+Run the `time curl` line twice; the second run is the real speed (the first includes warm-up).
+Expect `completion_tokens` around 40–50 and a total under ~45 s. A third identical run finishes
+in ~5 s because OVMS reuses the text it already read (`cached_tokens`); that isn't the real speed,
+but it does make **Regenerate summary** fast.
+
+### 3. Install OpenCode V2 and connect it to OVMS
 
 Hex only talks to an already running **OpenCode V2** service, which it finds through
 `~/.local/state/opencode/service*.json`. Hex never starts OpenCode, and OpenCode 1.x (the
@@ -264,34 +291,35 @@ The V2 Linux binary needs glibc ≤ 2.34, so it runs on Ubuntu 22.04.
    ```sh
    curl -fsSL https://opencode.ai/v2/install | bash
    exec $SHELL -l
-   opencode --version
+   opencode --version    # 2.x
    ```
 
-2. **Add the local model** in `~/.config/opencode/opencode.jsonc`. This is the V2 format for a custom
-   OpenAI-compatible provider; llama-server ignores the API key:
+2. **Configure** `~/.config/opencode/opencode.jsonc`. An old 1.x file (`opencode.json` with
+   `"provider"`, `"npm"`, `"options"`) uses a different format; move it aside first
+   (`mv ~/.config/opencode/opencode.json ~/.config/opencode/opencode.json.v1-backup`).
 
    ```jsonc
    {
      "$schema": "https://opencode.ai/config.json",
-     "model": "local/qwen3-4b",
+     "model": "ovms/OpenVINO/Qwen3.5-4B-int4-ov",
      "providers": {
-       "local": {
-         "name": "Local llama.cpp",
+       "ovms": {
+         "name": "OpenVINO (Intel GPU)",
          "package": "@opencode/ai/providers/openai-compatible",
-         "settings": {
-           "baseURL": "http://127.0.0.1:8080/v1",
-           "apiKey": "local"
-         },
+         "settings": { "baseURL": "http://127.0.0.1:8000/v1" },
          "models": {
-           "qwen3-4b": { "name": "Qwen3 4B Instruct (local)" }
+           "OpenVINO/Qwen3.5-4B-int4-ov": {
+             "body": { "reasoning_effort": "none" }   // thinking off: required
+           }
          }
        }
      }
    }
    ```
 
-   With Ollama instead of llama-server, no provider block is needed: OpenCode finds Ollama at
-   `http://127.0.0.1:11434` by itself.
+   `"reasoning_effort": "none"` turns thinking off (OVMS passes it to the model as
+   `enable_thinking: false`). Without it, Qwen3.5 writes ~500 hidden reasoning tokens before
+   answering, and every summary times out.
 
 3. **Start the background service** (it listens on `http://127.0.0.1:49374`):
 
@@ -299,34 +327,117 @@ The V2 Linux binary needs glibc ≤ 2.34, so it runs on Ubuntu 22.04.
    opencode service start
    opencode service status
    ls -l ~/.local/state/opencode/service*.json   # the file Hex looks for
+   opencode run "Say hi in three words"           # checks the config and the OVMS connection
    ```
 
-   After editing the config, run `opencode service restart`. To start the service at login, add
-   `opencode service start` (full path `~/.opencode/bin/opencode`) to GNOME's **Startup
-   Applications**.
+   After editing the config, run `opencode service restart`.
 
-4. **Turn on summaries in Hex:** Settings → Meetings → After a meeting → **Summaries: on**, then
-   choose `local/qwen3-4b` under **Model** (saved as `meetings.opencode_model`). Or from a terminal:
+4. **Start it automatically at login** with a systemd user unit. It runs the same
+   `opencode service start`, so Hex still finds the service file:
 
    ```sh
-   hex settings set meetings.opencode_model local/qwen3-4b
+   mkdir -p ~/.config/systemd/user
+   cat > ~/.config/systemd/user/opencode.service <<'EOF'
+   [Unit]
+   Description=OpenCode V2 background service (for Hex)
+
+   [Service]
+   Type=oneshot
+   RemainAfterExit=yes
+   ExecStart=%h/.opencode/bin/opencode service start
+   ExecStop=%h/.opencode/bin/opencode service stop
+
+   [Install]
+   WantedBy=default.target
+   EOF
+   opencode service stop            # let systemd own it from now on
+   systemctl --user daemon-reload
+   systemctl --user enable --now opencode.service
+   systemctl --user status opencode.service --no-pager
+   opencode service status
    ```
 
-5. Turn on the `live-chapters` Lab if you want chapters. Test with **Summarize** on an existing
-   meeting first.
+   OVMS starts by itself: Docker starts at boot (`systemctl is-enabled docker` should say
+   `enabled`; if not, `sudo systemctl enable docker`), and `--restart unless-stopped` brings the
+   container back. Check with `docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' ovms`.
 
-| Hex says | Meaning |
+### 4. Turn on summaries in Hex
+
+Settings → Meetings → After a meeting → **Summaries: on**, then choose
+`ovms/OpenVINO/Qwen3.5-4B-int4-ov` under **Model**. Hex uses this setting, not OpenCode's default
+`model`. From a terminal:
+
+```sh
+hex settings set meetings.opencode_model ovms/OpenVINO/Qwen3.5-4B-int4-ov
+```
+
+Test it with **Regenerate summary** on an existing meeting; there's no need to record a new one.
+Turn on the `live-chapters` Lab if you want chapters.
+
+### Which model, and measured speeds
+
+| Setup (summary of a ~3k-token transcript) | Total | Verdict |
+|---|---|---|
+| **OVMS, Qwen3.5-4B int4, thinking off** | **27 s** | ✅ Used |
+| Ollama (Vulkan), Qwen3.5-4B, thinking off | 33 s | Works |
+| Ollama (Vulkan), Qwen3-4B-Instruct-2507 | 51 s | Too close to the 60 s limit |
+| Ollama, Qwen3.5-4B, thinking on (default) | > 60 s | ❌ Times out |
+| CPU only (Ollama, `num_gpu=0`) | 143 s | ❌ Times out |
+| Ollama (Vulkan) on Mesa 23.2 | GPU hang | ❌ Upgrade Mesa (step 1) |
+
+- **4B is the right size.** Smaller 1–2B models are 2–3× faster but write flatter summaries, break
+  the JSON format more often, and are noticeably worse outside English. Speed beyond the time limit
+  isn't visible anyway, since the summary is written in the background after the meeting.
+- **7–9B models are too slow** on this integrated GPU: reading the summary prompt alone takes about
+  a minute.
+- **Thinking must be off.** With thinking on, the model spends the time limit reasoning.
+- If OVMS can't load Qwen3.5 (newer model design), use `OpenVINO/Qwen3-4B-int4-ov` instead, with
+  the same `reasoning_effort` setting.
+
+### Alternatives
+
+- **Ollama:** easiest to install, and OpenCode finds it at `http://127.0.0.1:11434` by itself.
+  On this laptop it was ~20% slower than OVMS. It also needs the Mesa upgrade, and
+  `Environment="OLLAMA_CONTEXT_LENGTH=8192"` in its systemd unit (`sudo systemctl edit ollama`),
+  so the summary prompt isn't cut off. Turning thinking off through OpenCode (Ollama's
+  OpenAI-compatible API with `reasoning_effort: "none"`) wasn't verified here.
+- **llama.cpp with Vulkan:** this is the engine Ollama uses, so expect Ollama's speed. The
+  `llama-*-bin-ubuntu-vulkan-x64.tar.gz` release build runs on Ubuntu 22.04:
+  `llama-server -hf unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M -c 8192 -ngl 99 --host 127.0.0.1 --port 8080 --jinja`,
+  then point an OpenCode provider at `http://127.0.0.1:8080/v1`.
+- **llama.cpp with SYCL** (Intel oneAPI): not tested. It needs the oneAPI toolkit (several GB) or
+  the `ghcr.io/ggml-org/llama.cpp:server-intel` image, and is unlikely to beat OpenVINO on this chip.
+- **IPEX-LLM** (Intel's Ollama/llama.cpp builds): archived in January 2026; skip it.
+- **The NPU** ("Intel AI Boost"): slow at reading long prompts, so not useful for summaries.
+
+### Detailed minutes
+
+Hex's summary is a two-sentence label. For full minutes, give the saved transcript (Markdown; the
+meeting's menu shows where it is) to OpenCode directly. Outside Hex there's no 60 s limit, so a
+long meeting takes a minute or two:
+
+```sh
+opencode run "Read $HOME/path/to/meeting.md and write meeting minutes: key topics, decisions, \
+action items with owners, open questions. Use the meeting's language."
+```
+
+### Troubleshooting
+
+| Problem | Fix |
 |---|---|
-| "OpenCode isn't running" | Start it with `opencode service start` |
-| "OpenCode answered without JSON" / "invalid JSON" | The model didn't follow the format; use an instruct (not thinking) model |
-| A timeout | The model is too slow for the limits above; check `llama-bench` and try a 3B model |
+| "OpenCode isn't running" | `opencode service start` |
+| Summary times out | Thinking is probably on: check `"reasoning_effort": "none"` in `opencode.jsonc`, then `opencode service restart`. Re-run the speed test |
+| "OpenCode answered without JSON" / "invalid JSON" | The model didn't follow the format; use a 4B model, not a smaller one |
+| `vk::DeviceLostError`, `GPU HANG` in `dmesg` | Mesa is too old; see step 1 |
+| `docker: unknown flag: --device /dev/dri --group-add …` | zsh didn't split a variable; write the flags out (step 2) |
+| OVMS answers nothing | `docker logs ovms \| tail -20`; the model may still be downloading or loading |
 
 ### Caveats
 
-- Upstream says live chapters "have not run in a real recording", so expect rough edges with any
-  model. Summaries and titles are more mature.
-- The same OpenCode model also serves Modes rewriting in dictation. That runs while you wait for
-  the paste, so a 3B model feels noticeably faster there.
+- Upstream says live chapters "have not run in a real recording", so expect rough edges. Summaries
+  and titles are more mature.
+- The same OpenCode model also serves Modes rewriting in dictation, which runs while you wait for
+  the paste.
 
 ## Automatic builds
 
