@@ -439,6 +439,119 @@ action items with owners, open questions. Use the meeting's language."
 - The same OpenCode model also serves Modes rewriting in dictation, which runs while you wait for
   the paste.
 
+## Bonus: LikeC4 diagrams in VS Code chat (Continue + local model)
+
+The same OVMS server (see [Local AI model](#local-ai-model-for-meeting-summaries-and-live-chapters))
+can power [Continue](https://www.continue.dev/) in VS Code, and Continue can query
+[LikeC4](https://likec4.dev/) architecture models through LikeC4's MCP server. Then you can ask
+things like *"list all incoming relationships of the backend api"* about your own `.c4` files,
+without sending them anywhere. This setup is tested on the same laptop.
+
+### LikeC4's MCP server: what doesn't work
+
+- **The VS Code extension's built-in MCP server isn't usable from Continue.** It registers itself
+  only with VS Code's own MCP support (Copilot chat), over stdio, and doesn't listen on any port.
+- **`http://localhost:33335/mcp` only exists if you start `likec4 mcp --http` yourself.** Pointing
+  Continue at it otherwise fails to connect.
+
+Instead, let Continue start the official `@likec4/mcp` package itself.
+
+### 1. Node.js 22
+
+`@likec4/mcp` (1.61) needs **Node.js ≥ 22.23.3**; Ubuntu 22.04's own `nodejs` is version 12.
+Install a current one with nvm:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+exec $SHELL -l
+nvm install 22 && nvm alias default 22
+node -v; which npx          # note the full npx path for the config below
+
+npx -y @likec4/mcp -h       # downloads it and prints the options
+```
+
+### 2. Configure Continue
+
+`~/.continue/config.yaml`:
+
+```yaml
+name: Local
+version: 1.0.0
+schema: v1
+models:
+  - name: Qwen3.5 4B (OpenVINO)
+    provider: openai
+    model: OpenVINO/Qwen3.5-4B-int4-ov
+    apiBase: http://127.0.0.1:8000/v1
+    apiKey: none
+    roles: [chat, edit, apply]
+    capabilities: [tool_use]          # without it, Continue sends no tools
+    defaultCompletionOptions:
+      contextLength: 16384            # agent prompt + tool list need the room
+    requestOptions:
+      extraBodyProperties:
+        reasoning_effort: none        # remove to let it think: slower, better tool choices
+mcpServers:
+  - name: likec4
+    type: stdio
+    command: /home/YOU/.nvm/versions/node/v22.X.Y/bin/npx      # from `which npx`
+    args: ["-y", "@likec4/mcp"]
+    env:
+      LIKEC4_WORKSPACE: /home/YOU/path/to/your/likec4-workspace
+      PATH: /home/YOU/.nvm/versions/node/v22.X.Y/bin:/usr/bin:/bin
+```
+
+- Use full paths: VS Code started from the desktop doesn't load your shell settings, so it may
+  not find nvm's `npx`.
+- `LIKEC4_WORKSPACE` is the folder with your `.c4` files. Without it, the server reads the folder
+  it was started in.
+
+Reload VS Code (Ctrl+Shift+P → **Developer: Reload Window**).
+
+### 3. Turn it on in Continue
+
+1. Continue's settings → MCP servers: `likec4` shows as connected.
+2. **Enable it there.** A connected server whose tools aren't enabled sends nothing to the model,
+   which then says it can't find the tools.
+3. In the chat, choose **Agent** mode; Chat mode never sends tools. In the tools menu, set the
+   likec4 tools to *Automatic* (they only read).
+4. Test: *"Use the likec4 tools: call list-projects, then read-project-summary, and tell me which
+   elements and views my model has."* Tool-call cards appear in the chat. An answer without them
+   came from the model's memory.
+
+**With a 4B model:** 22 tools make a long list, which slows the model and makes it less reliable.
+Keep about five enabled (`list-projects`, `read-project-summary`, `search-element`,
+`read-element`, `find-relationships`), and name the tool in the question if it doesn't pick one.
+The first message in a chat is slow (the tool list is long); follow-ups are faster because OVMS
+reuses text it already read. For multi-step questions or larger edits,
+`OpenVINO/Qwen3.5-9B-int4-ov` in a second OVMS container on another port is clearly better.
+
+### Editing diagrams
+
+LikeC4's MCP tools only read: search, relationship queries, analysis, plus `preview-view` (renders
+a view from DSL text without saving) and `open-view`. Edits go through Continue's own file tools:
+
+1. `read-element` / `read-view` return a `sourceLocation` (file and line).
+2. Continue edits that `.c4` file and shows a diff to accept or reject.
+3. `preview-view` checks a new view before it's written; the LikeC4 extension flags syntax errors
+   in VS Code's **Problems** panel afterwards.
+
+Example: *"Use read-element to find where `backend` is defined, then add a relationship from
+`backend` to `queue` titled "publishes events" in the same file."*
+
+A 4B model barely knows the LikeC4 DSL, so keep edits small and review every diff. LikeC4
+publishes a DSL reference as an agent skill (`npx skills add https://likec4.dev/`); add it as a
+Continue rule (`.continue/rules/`) or attach it with `@` so the model writes valid syntax.
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Continue: likec4 "failed to connect" | Don't use port 33335; use the stdio config above. Check `node -v` ≥ 22 and the full `npx` path |
+| Connected, but the model can't find the tools | Enable the server in Continue's MCP settings; use Agent mode; check `capabilities: [tool_use]` |
+| The model answers without calling tools | Fewer tools enabled, name the tool in the question, or let it think / use 9B |
+| No tool calls even in a direct test | `curl` OVMS with a `tools` field and check `.choices[0].message.tool_calls`; see `docker logs ovms` |
+
 ## Automatic builds
 
 Every day at 06:17 UTC the workflow looks up upstream's latest stable release (`vX.Y.Z`; the
