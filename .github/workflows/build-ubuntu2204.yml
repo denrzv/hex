@@ -50,10 +50,13 @@ jobs:
           ref=$INPUT_REF
           build=true
           if [ -z "$ref" ]; then
-            # The "latest" release excludes prereleases (upstream's ios-beta-* builds).
-            ref=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
-            if ! printf '%s' "$ref" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "::error::Upstream's latest release tag '$ref' is not a vX.Y.Z desktop release."
+            # Newest published vX.Y.Z desktop release. Not releases/latest: upstream's iOS
+            # releases (ios-*) aren't always marked prerelease and can become "latest".
+            ref=$(gh api "repos/$UPSTREAM/releases?per_page=100" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+              | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
+            if [ -z "$ref" ]; then
+              echo "::error::No vX.Y.Z desktop release found among upstream's recent releases."
               exit 1
             fi
             suffix=ubuntu22.04
